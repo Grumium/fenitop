@@ -20,7 +20,8 @@ Reference:
 
 Modified 2026 by Jan-David Förster for the TopoloGUI fork
 (https://github.com/Grumium/fenitop):
-NaN guard in the OC update, DOLFINx 0.11 port.
+NaN guard and unit-independent multiplier search in the OC update,
+unit-independent objective in the MMA update, DOLFINx 0.11 port.
 Full list of deviations from upstream: CHANGES_FROM_FENITOP.md
 in https://github.com/Grumium/topologui
 """
@@ -32,14 +33,31 @@ from scipy.linalg import solve
 
 
 def optimality_criteria(rho, rho_min, rho_max, V, dCdrho, dVdrho, move=0.05):
-    """Solution update scheme with optimality criteria (OC)."""
-    lb, ub = 0.0, 1e6
-    comm = MPI.COMM_WORLD
+    """Solution update scheme with optimality criteria (OC).
 
-    while ub-lb > 1e-4:
-        mid = (lb+ub) / 2.0
+    The Lagrange multiplier of the volume constraint has the unit of
+    ``dCdrho / dVdrho``, so its size follows the unit system, the load and the
+    mesh.  It is therefore bracketed relative to the largest such ratio and
+    bisected to a relative tolerance; an absolute interval and tolerance would
+    miss the volume target as soon as the multiplier leaves their range.
+    """
+    comm = MPI.COMM_WORLD
+    # Energy gained per volume spent.  Positive wherever material helps.
+    gain = -dCdrho / (dVdrho + 1e-12)
+    scale = comm.allreduce(np.max(gain, initial=0.0), op=MPI.MAX)
+    if not 0.0 < scale < np.inf:
+        # Nothing gains, so every multiplier gives the same update -- or the
+        # sensitivities are broken, which the caller's NaN check reports.
+        scale = 1.0
+
+    # At the upper end every element is at the floor below, so all material
+    # that may go is removed; the lower end sits as far under the largest gain
+    # as double precision resolves.
+    lb, ub = 1e-16*scale, 1e12*scale
+    while ub > lb*(1.0+1e-9):
+        mid = np.sqrt(lb) * np.sqrt(ub)
         # Ensure the argument to sqrt is always positive to avoid NaN
-        sqrt_arg = np.maximum(-dCdrho / (dVdrho + 1e-12) / mid, 1e-12)
+        sqrt_arg = np.maximum(gain / mid, 1e-12)
         rho_new = np.maximum.reduce([np.minimum.reduce(
             [rho * sqrt_arg**0.5, rho+move, rho_max]), rho-move, rho_min])
         # Use standard MPI sum for speed (non-deterministic but faster)
@@ -108,6 +126,19 @@ def mma_optimizer(m, n, opt_iter, xval, xmin, xmax, xold1, xold2, df0dx, fval,
     comm = MPI.COMM_WORLD
     n_global = comm.allreduce(n, op=MPI.SUM)
     epsimin = np.sqrt(m+n_global)*1e-9
+
+    # Bring the sensitivities to a size of about one per variable.  The
+    # subproblem compares them with plain numbers -- the constraint penalty c,
+    # the regularization feps, the tolerance epsimin -- so an objective in
+    # large units would buy its way out of the constraints, and a fine mesh,
+    # whose elements each contribute little, would drown in feps.  Neither
+    # factor moves the minimizer, and the asymptotes do not depend on them, so
+    # they may differ from one iteration to the next.  The constraints have to
+    # be stated as fractions of their limits.
+    total = comm.allreduce(np.abs(df0dx).sum(), op=MPI.SUM)
+    if 0.0 < total < np.inf:
+        df0dx = df0dx * (n_global / total)
+    fval, dfdx = np.asarray(fval) * n_global, dfdx * n_global
 
     # Evaluate the asymptotes (low and upp)
     xrange = xmax - xmin

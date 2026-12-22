@@ -262,8 +262,13 @@ def topopt(fem, opt, on_iteration=None, on_setup=None, on_finish=None):
             g_vec = np.array([V_value-opt["vol_frac"]])
             dJdrho, dgdrho = dCdrho, np.vstack([dVdrho])
         else:
-            g_vec = np.array([V_value-opt["vol_frac"], C_value-opt.get("compliance_bound", 1e9)])
-            dJdrho, dgdrho = dUdrho, np.vstack([dVdrho, dCdrho])
+            # The compliance limit is stated relative to its bound: the volume
+            # constraint beside it is a fraction, and MMA penalizes violating
+            # either by the same plain number.
+            bound = opt.get("compliance_bound", 1e9)
+            size = 1.0/bound if bound > 0 else 1.0
+            g_vec = np.array([V_value-opt["vol_frac"], (C_value-bound)*size])
+            dJdrho, dgdrho = dUdrho, np.vstack([dVdrho, dCdrho*size])
         # Project the sensitivities onto the symmetric subspace before the
         # step, so the optimizer never proposes a step that leaves it.  The
         # projector is symmetric, which is exactly what the chain rule wants
