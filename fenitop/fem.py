@@ -33,7 +33,7 @@ from dolfinx.mesh import locate_entities_boundary, meshtags
 from dolfinx.fem import (functionspace, Function, Constant,
                          dirichletbc, locate_dofs_topological)
 
-from fenitop.utility import create_mechanism_vectors
+from fenitop.utility import add_face_springs, create_mechanism_vectors
 from fenitop.utility import LinearProblem
 
 
@@ -399,12 +399,15 @@ def form_fem(fem, opt):
     # rest.
     settings = direction_config
     traction_facets = []
+
+    def region_facets(locator):
+        """Local boundary facets of a region, named directly or by position."""
+        if getattr(locator, "_facet_indices", None) is not None:
+            return np.array(sorted(locator._facet_indices), dtype=np.int32)
+        return locate_entities_boundary(mesh, fdim, locator)
+
     for traction, traction_bc in fem["traction_bcs"]:
-        if hasattr(traction_bc, '_facet_indices') and traction_bc._facet_indices is not None:
-            current_facets = np.array(sorted(traction_bc._facet_indices), dtype=np.int32)
-        else:
-            current_facets = locate_entities_boundary(mesh, fdim, traction_bc)
-        traction_facets.append([int(f) for f in current_facets])
+        traction_facets.append([int(f) for f in region_facets(traction_bc)])
 
     # An uncertain load needs its own facet group: its basis loads act where
     # it acts, and a facet it shared with another load could not carry both
@@ -591,6 +594,15 @@ def form_fem(fem, opt):
                 classes.append(class_bcs)
             opt["direction_bcs"] = classes
 
+    # When symmetry planes reduce the computational domain, integrals cover
+    # only a fraction of the full domain; this is how many times it fits.
+    sym_factor = 1
+    for sbc in fem.get("symmetry_bcs", []):
+        if sbc.get("type") == "rotational_c4":
+            sym_factor *= 4  # quarter domain (90° sector)
+        else:
+            sym_factor *= 2  # half domain (mirror plane)
+
     if opt["opt_compliance"]:
         spring_vec = opt["l_vec"] = None
     else:
@@ -628,6 +640,12 @@ def form_fem(fem, opt):
                 lv_arr[sym_dofs] *= 0.5
                 lv.array[:] = lv_arr
 
+        # Springs given for their whole face integrate over the solved side
+        # only, so they come after the halving above and are exempt from it.
+        add_face_springs(V, opt["in_spring"], opt["out_spring"],
+                         spring_vec, opt["l_vec"], region_facets, sym_factor,
+                         out_sign=opt.get("out_spring_sign", 1))
+
     linear_problem = LinearProblem(u_field, lambda_field, lhs, rhs, opt["l_vec"],
                                    spring_vec, bcs, fem["petsc_options"],
                                    mpc=mpc, direction_rhs=opt["direction_rhs"],
@@ -656,20 +674,10 @@ def form_fem(fem, opt):
         linear_problem.lam_wrap = lambda_field.x.petsc_vec
 
 
-    # Define optimization-related variables
-    # When symmetry planes reduce the computational domain, the integrals
-    # (compliance, f_int) only cover a fraction of the full domain.  Scale
-    # them so that objective values and sensitivities are consistent with
-    # the full-domain problem.  Volume fraction (volume/total_volume) is a
-    # ratio of integrals over the same domain and therefore needs no
-    # correction.
-    sym_factor = 1
-    for sbc in fem.get("symmetry_bcs", []):
-        if sbc.get("type") == "rotational_c4":
-            sym_factor *= 4  # quarter domain (90° sector)
-        else:
-            sym_factor *= 2  # half domain (mirror plane)
-
+    # Define optimization-related variables.  Compliance and f_int are scaled
+    # by sym_factor so that objective values and sensitivities are consistent
+    # with the full-domain problem.  Volume fraction (volume/total_volume) is
+    # a ratio of integrals over the same domain and needs no correction.
     opt["f_int"] = sym_factor * ufl.inner(sigma(u_field), epsilon(v))*dx
     opt["compliance"] = sym_factor * ufl.inner(sigma(u_field), epsilon(u_field))*dx
     # The volume functional deliberately covers the whole mesh, passive zones

@@ -22,7 +22,8 @@ Modified 2026 by Jan-David Förster for the TopoloGUI fork
 (https://github.com/Grumium/fenitop):
 solver tuning (GAMG defaults, near-nullspace, warm starts, adaptive
 rebuilds), Dirichlet diagonal rescaling, MPC support, PETSc feature
-fallback, VTKHDF export, Plotter removed, DOLFINx 0.11 port.
+fallback, VTKHDF export, Plotter removed, springs given per face,
+DOLFINx 0.11 port.
 Full list of deviations from upstream: CHANGES_FROM_FENITOP.md
 in https://github.com/Grumium/topologui
 """
@@ -32,14 +33,79 @@ import numpy as np
 from scipy.spatial import cKDTree
 from mpi4py import MPI as _MPI
 from petsc4py import PETSc
+import dolfinx.fem
 import dolfinx.io
+import dolfinx.mesh
+import ufl
 from dolfinx.fem import form, Function
 from dolfinx import la
 from dolfinx.fem.petsc import (create_vector, create_matrix,
                                assemble_vector, assemble_matrix, set_bc)
 
+def is_face_spring(entry):
+    """Whether a spring entry states the stiffness of its whole face."""
+    if len(entry) < 4 or entry[3] == "node":
+        return False
+    if entry[3] != "face":
+        raise ValueError(f"a spring acts per \"face\" or per \"node\", "
+                         f"not per {entry[3]!r}")
+    return True
+
+
+def add_face_springs(func_space, in_spring, out_spring, spring_vec, l_vec,
+                     facets_of, sym_factor=1, out_sign=1):
+    """Add the springs whose stiffness is given for the whole face.
+
+    Every node gets the share of the face it carries, ``∫N_i dS / A``, so the
+    total is the entered value on any mesh, and the output displacement is
+    the face's mean rather than a sum that grows with the node count.
+
+    Parameters
+    ----------
+    facets_of : callable
+        Maps a region locator to its local facet indices.
+    sym_factor : int
+        How many times the solved part fits into the full domain.  The face
+        area measured here is that of the solved part, so the full face is
+        that many times larger.  Nodes on a symmetry plane need no special
+        care: only the solved side of the face contributes to them.
+    """
+    mesh = func_space.mesh
+    fdim = mesh.topology.dim - 1
+    owned = func_space.dofmap.index_map.size_local * func_space.dofmap.index_map_bs
+    v = ufl.TestFunction(func_space)
+    for n, entry in enumerate([in_spring, out_spring]):
+        if not is_face_spring(entry):
+            continue
+        locator, direction, value = entry[:3]
+        facets = np.unique(np.asarray(facets_of(locator), dtype=np.int32))
+        tags = dolfinx.mesh.meshtags(mesh, fdim, facets,
+                                     np.full(len(facets), 1, dtype=np.int32))
+        ds = ufl.Measure("ds", domain=mesh, subdomain_data=tags)
+        share = dolfinx.fem.assemble_vector(
+            form(v[["x", "y", "z"].index(direction)]*ds(1)))
+        share.scatter_reverse(la.InsertMode.add)
+        weights = share.array[:owned]
+        area = mesh.comm.allreduce(weights.sum(), op=_MPI.SUM) * sym_factor
+        if not area > 0.0:
+            raise ValueError(
+                f"the {'output' if n else 'input'} spring's region contains "
+                "no boundary face, so there is no area to spread its "
+                "stiffness over.")
+        spring_vec.array[:owned] += value*weights/area
+        if n == 1:
+            l_vec.array[:owned] += out_sign*weights/area
+
+
 def create_mechanism_vectors(func_space, in_spring, out_spring, dof_coords=None, out_sign=1):
     """Create vectors for compliant mechanism design.
+
+    A spring entry is ``[locator, axis, stiffness]``, where the stiffness
+    acts on *every node* of the region, as upstream defines it.  Its total
+    then grows with the number of nodes, so refining the mesh stiffens the
+    spring.  ``[locator, axis, stiffness, "face"]`` gives the total for the
+    whole face instead; those entries are skipped here and added by
+    ``add_face_springs()``.
 
     Parameters
     ----------
@@ -68,7 +134,10 @@ def create_mechanism_vectors(func_space, in_spring, out_spring, dof_coords=None,
     else:
         local_nodes = dof_coords
 
-    for n, (locator, direction, value) in enumerate([in_spring, out_spring]):
+    for n, entry in enumerate([in_spring, out_spring]):
+        if is_face_spring(entry):
+            continue
+        locator, direction, value = entry[:3]
         ctrl_nodes = local_indices[locator(local_nodes.T)]
         offset = ["x", "y", "z"].index(direction)
         ctrl_dofs = ctrl_nodes*block_size + offset
